@@ -143,11 +143,6 @@ jobs:
                         id
                         name
                       }
-                      ... on ProjectV2SingleSelectField {
-                        id
-                        name
-                        options { id name }
-                      }
                     }
                   }
                 }
@@ -157,23 +152,13 @@ jobs:
             -F number=$PROJECT_NUMBER > project_data.json
 
           PROJECT_ID=$(jq -r '.data.organization.projectV2.id' project_data.json)
-          STATUS_FIELD_ID=$(jq -r '.data.organization.projectV2.fields.nodes[] | select(.name == "Status") | .id' project_data.json)
-          BACKLOG_OPTION_ID=$(jq -r '[.data.organization.projectV2.fields.nodes[] | select(.name == "Status") | .options[] | select(.name == "Backlog" or .name == "BackLog") | .id][0] // ""' project_data.json)
           MAIN_TASK_FIELD_ID=$(jq -r '.data.organization.projectV2.fields.nodes[] | select(.name == "Main Task ID") | .id' project_data.json)
           SUB_TASK_FIELD_ID=$(jq -r '.data.organization.projectV2.fields.nodes[] | select(.name == "Sub Task ID") | .id' project_data.json)
-          CREATION_DATE_FIELD_ID=$(jq -r '.data.organization.projectV2.fields.nodes[] | select(.name == "Creation Date") | .id' project_data.json)
-          MEETING_TOPIC_FIELD_ID=$(jq -r '.data.organization.projectV2.fields.nodes[] | select(.name == "Meeting Topic") | .id' project_data.json)
-          NO_MEETING_OPTION_ID=$(jq -r '.data.organization.projectV2.fields.nodes[] | select(.name == "Meeting Topic") | .options[] | select(.name == "No") | .id' project_data.json)
 
           {
             echo "PROJECT_ID=$PROJECT_ID"
-            echo "STATUS_FIELD_ID=$STATUS_FIELD_ID"
-            echo "BACKLOG_OPTION_ID=$BACKLOG_OPTION_ID"
             echo "MAIN_TASK_FIELD_ID=$MAIN_TASK_FIELD_ID"
             echo "SUB_TASK_FIELD_ID=$SUB_TASK_FIELD_ID"
-            echo "CREATION_DATE_FIELD_ID=$CREATION_DATE_FIELD_ID"
-            echo "MEETING_TOPIC_FIELD_ID=$MEETING_TOPIC_FIELD_ID"
-            echo "NO_MEETING_OPTION_ID=$NO_MEETING_OPTION_ID"
           } >> "$GITHUB_ENV"
 
       - name: Add issue to project
@@ -185,12 +170,17 @@ jobs:
         run: |
           set -euo pipefail
 
-          project_item_id=$(gh api graphql -f query='
+          gh api graphql -f query='
             mutation($project: ID!, $issue: ID!) {
               addProjectV2ItemById(input: {projectId: $project, contentId: $issue}) {
-                item { id }
+                item {
+                  id
+                  main: fieldValueByName(name: "Main Task ID") { __typename }
+                  sub: fieldValueByName(name: "Sub Task ID") { __typename }
+                }
               }
-            }' -f project=$PROJECT_ID -f issue=$ISSUE_ID --jq '.data.addProjectV2ItemById.item.id')
+            }' -f project=$PROJECT_ID -f issue=$ISSUE_ID --jq '.data.addProjectV2ItemById.item' > project_item.json
+          project_item_id=$(jq -er '.id' project_item.json)
 
           echo "PROJECT_ITEM_ID=$project_item_id" >> "$GITHUB_ENV"
 
@@ -202,11 +192,6 @@ jobs:
           PROJECT_ITEM_ID: ${{ env.PROJECT_ITEM_ID }}
           MAIN_TASK_FIELD_ID: ${{ env.MAIN_TASK_FIELD_ID }}
           SUB_TASK_FIELD_ID: ${{ env.SUB_TASK_FIELD_ID }}
-          BACKLOG_OPTION_ID: ${{ env.BACKLOG_OPTION_ID }}
-          STATUS_FIELD_ID: ${{ env.STATUS_FIELD_ID }}
-          CREATION_DATE_FIELD_ID: ${{ env.CREATION_DATE_FIELD_ID }}
-          MEETING_TOPIC_FIELD_ID: ${{ env.MEETING_TOPIC_FIELD_ID }}
-          NO_MEETING_OPTION_ID: ${{ env.NO_MEETING_OPTION_ID }}
         run: |
           set -euo pipefail
 
@@ -226,39 +211,7 @@ jobs:
               }' -f projectId=$PROJECT_ID -f projectItemId=$PROJECT_ITEM_ID -f fieldId=$field_id -f value="$value" >/dev/null
           }
 
-          update_select_field() {
-            local field_id="$1"
-            local option_id="$2"
-            [ -z "$field_id" ] && return 0
-            [ -z "$option_id" ] && return 0
-            gh api graphql -f query='
-              mutation($projectId: ID!, $projectItemId: ID!, $fieldId: ID!, $value: String!) {
-                updateProjectV2ItemFieldValue(input: {
-                  projectId: $projectId,
-                  itemId: $projectItemId,
-                  fieldId: $fieldId,
-                  value: { singleSelectOptionId: $value }
-                }) { projectV2Item { id } }
-              }' -f projectId=$PROJECT_ID -f projectItemId=$PROJECT_ITEM_ID -f fieldId=$field_id -f value="$option_id" >/dev/null
-          }
-
-          update_date_field() {
-            local field_id="$1"
-            local value="$2"
-            [ -z "$field_id" ] && return 0
-            [ -z "$value" ] && return 0
-            gh api graphql -f query='
-              mutation($projectId: ID!, $projectItemId: ID!, $fieldId: ID!, $value: Date!) {
-                updateProjectV2ItemFieldValue(input: {
-                  projectId: $projectId,
-                  itemId: $projectItemId,
-                  fieldId: $fieldId,
-                  value: { date: $value }
-                }) { projectV2Item { id } }
-              }' -f projectId=$PROJECT_ID -f projectItemId=$PROJECT_ITEM_ID -f fieldId=$field_id -f value="$value" >/dev/null
-          }
-
-          LABELS=$(echo '${{ toJson(github.event.issue.labels) }}' | jq -r '.[].name')
+          LABELS=$(jq -r '.issue.labels[]?.name' "$GITHUB_EVENT_PATH")
           ISSUE_BODY=$(jq -r '.issue.body // ""' "$GITHUB_EVENT_PATH")
 
           if [ "$IS_ORGANISATION_REPO" = "true" ]; then
@@ -290,9 +243,12 @@ jobs:
             MAIN_TASK_NAME="$DEFAULT_MAIN_TASK"
           fi
 
-          update_text_field "$MAIN_TASK_FIELD_ID" "$MAIN_TASK_NAME"
+          if jq -e '.main == null' project_item.json >/dev/null; then
+            update_text_field "$MAIN_TASK_FIELD_ID" "$MAIN_TASK_NAME"
+          fi
 
-          if [ "$IS_ORGANISATION_REPO" != "true" ] && [ -n "$SUB_TASK_FIELD_ID" ]; then
+          if [ "$IS_ORGANISATION_REPO" != "true" ] && [ -n "$SUB_TASK_FIELD_ID" ] &&
+             jq -e '.sub == null' project_item.json >/dev/null; then
             if echo "$LABELS" | grep -Fxq "bug"; then
               SUB_TASK_NAME="$SUB_TASK_PREFIX | Bug"
             elif echo "$LABELS" | grep -Fxq "enhancement"; then
@@ -306,7 +262,3 @@ jobs:
             fi
             update_text_field "$SUB_TASK_FIELD_ID" "$SUB_TASK_NAME"
           fi
-
-          update_select_field "$STATUS_FIELD_ID" "$BACKLOG_OPTION_ID"
-          update_date_field "$CREATION_DATE_FIELD_ID" "$(date -u +'%Y-%m-%d')"
-          update_select_field "$MEETING_TOPIC_FIELD_ID" "$NO_MEETING_OPTION_ID"
